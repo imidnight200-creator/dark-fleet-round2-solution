@@ -1,0 +1,501 @@
+r"""
+Dark Fleet Round 2 - v7 Master Pipeline (Audited & Production-Ready)
+Target Hardware: Local RTX 4050 GPU + 16GB RAM
+Save in: D:\ml project round 2\run_v7_master.py
+Run in terminal: python run_v7_master.py
+"""
+import os, gc, time, warnings
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+import xgboost as xgb
+from catboost import CatBoostClassifier
+from sklearn.ensemble import RandomForestClassifier, ExtraTreesClassifier
+from sklearn.cluster import KMeans
+from sklearn.model_selection import GroupKFold
+from sklearn.metrics import f1_score, classification_report
+
+warnings.filterwarnings('ignore')
+T_START = time.time()
+
+# ==============================================================================
+# 0. PATHS & HELPERS
+# ==============================================================================
+DATA  = r"D:\ml project round 2"
+CACHE = os.path.join(DATA, "cache_v1")
+os.makedirs(CACHE, exist_ok=True)
+
+def hav_km(lat1, lon1, lat2, lon2):
+    R = 6371.0
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dp, dl = np.radians(lat2 - lat1), np.radians(lon2 - lon1)
+    a = np.sin(dp / 2.0) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2.0) ** 2
+    return 2.0 * R * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+# ==============================================================================
+# 1. EXTRACT & CACHE v7 SPOOFING + DIURNAL PHYSICS (16GB RAM Safe)
+# ==============================================================================
+def extract_v7_spoof_diurnal(split_name):
+    cache_p = os.path.join(CACHE, f'{split_name}_v7_spoof.parquet')
+    if os.path.exists(cache_p):
+        print(f"[Cache] Loaded {split_name}_v7_spoof.parquet")
+        return pd.read_parquet(cache_p)
+
+    pq_path = os.path.join(DATA, f'{split_name}_pings.parquet')
+    if not os.path.exists(pq_path):
+        raise FileNotFoundError(f"Missing {pq_path}")
+
+    t0 = time.time()
+    p = pd.read_parquet(
+        pq_path,
+        columns=['ship_id', 'ts', 'lat', 'lon', 'sog', 'receiver', 'dist_shore_km']
+    ).drop_duplicates(['ship_id', 'ts']).sort_values(['ship_id', 'ts']).reset_index(drop=True)
+
+    same  = p['ship_id'].eq(p['ship_id'].shift(1))
+    dt_hr = np.where(same, (p['ts'] - p['ts'].shift(1)) / 3600.0, np.nan)
+    dkm   = np.where(same, hav_km(p['lat'].shift(1), p['lon'].shift(1), p['lat'], p['lon']), np.nan)
+    imp_sog = np.where(dt_hr > 1e-4, (dkm / np.maximum(dt_hr, 1e-4)) / 1.852, np.nan)
+
+    # GPS Spoofing physics: impossible speed jumps, short-time teleports, terrestrial receiver far offshore
+    p['imp_sog']        = imp_sog.astype(np.float32)
+    p['sog_mismatch']   = np.abs(imp_sog - p['sog']).astype(np.float32)
+    p['is_jump_35kn']   = np.where(same & (imp_sog > 35.0), 1.0, 0.0).astype(np.float32)
+    p['is_teleport']    = np.where(same & (dt_hr < 0.5) & (dkm > 25.0), 1.0, 0.0).astype(np.float32)
+    p['terr_far_shore'] = ((p['receiver'] == 'T') & (p['dist_shore_km'] > 70.0)).astype(np.float32)
+
+    # Diurnal (day vs night) patterns using UTC hour (consistent within Indian Ocean longitudes)
+    hr = ((p['ts'] // 3600) % 24).astype(np.int8)
+    is_night = ((hr >= 14) | (hr < 2)).astype(np.float32)  # ~19:30 to 07:30 IST
+    p['is_night']  = is_night
+    p['night_sog'] = np.where(is_night > 0.5, p['sog'], np.nan).astype(np.float32)
+    p['day_sog']   = np.where(is_night < 0.5, p['sog'], np.nan).astype(np.float32)
+
+    g = p.groupby('ship_id', sort=False)
+    n_pings = np.maximum(g.size(), 1)
+    night_sog_m = g['night_sog'].mean()
+    day_sog_m   = g['day_sog'].mean()
+
+    out = pd.DataFrame({
+        'imp_sog_max':         g['imp_sog'].max().astype(np.float32),
+        'imp_sog_q99':         g['imp_sog'].quantile(0.99).astype(np.float32),
+        'sog_mismatch_mean':   g['sog_mismatch'].mean().astype(np.float32),
+        'sog_mismatch_max':    g['sog_mismatch'].max().astype(np.float32),
+        'jump_35kn_cnt':       g['is_jump_35kn'].sum().astype(np.float32),
+        'jump_35kn_rate':      (g['is_jump_35kn'].sum() / n_pings).astype(np.float32),
+        'teleport_cnt':        g['is_teleport'].sum().astype(np.float32),
+        'terr_far_shore_cnt':  g['terr_far_shore'].sum().astype(np.float32),
+        'terr_far_shore_frac': g['terr_far_shore'].mean().astype(np.float32),
+        'night_ping_frac':     g['is_night'].mean().astype(np.float32),
+        'night_day_sog_diff':  (night_sog_m - day_sog_m).astype(np.float32),
+    })
+
+    out = out.replace([np.inf, -np.inf], np.nan).astype(np.float32)
+    out.to_parquet(cache_p)
+    del p; gc.collect()
+    print(f"[v7 Spoof/Diurnal] {split_name}: {out.shape} in {time.time()-t0:.1f}s")
+    return out
+
+has_un = os.path.exists(os.path.join(DATA, 'unlabelled_pings.parquet')) and os.path.exists(os.path.join(CACHE, 'unlabelled_kin.parquet'))
+
+v7_tr = extract_v7_spoof_diurnal('train')
+v7_te = extract_v7_spoof_diurnal('test')
+v7_un = extract_v7_spoof_diurnal('unlabelled') if has_un else None
+
+# Load v6 cached artifacts (already generated by run_v6_master.py)
+dkin_tr = pd.read_parquet(os.path.join(CACHE, 'train_v6_dkin.parquet'))
+dkin_te = pd.read_parquet(os.path.join(CACHE, 'test_v6_dkin.parquet'))
+dkin_un = pd.read_parquet(os.path.join(CACHE, 'unlabelled_v6_dkin.parquet')) if (has_un and os.path.exists(os.path.join(CACHE, 'unlabelled_v6_dkin.parquet'))) else None
+
+pg_tr  = pd.read_parquet(os.path.join(CACHE, 'train_v6_pgraph.parquet'))
+pg_bob = pd.read_parquet(os.path.join(CACHE, 'bob_v6_pgraph.parquet'))
+
+# ==============================================================================
+# 2. ASSEMBLE FULL DOMAIN-INVARIANT FEATURE MATRICES + STRICT ALIGNMENT
+# ==============================================================================
+def load_opt(fname, ref_index, fallback_cols=None):
+    fp = os.path.join(CACHE, fname)
+    if os.path.exists(fp):
+        return pd.read_parquet(fp).reindex(ref_index)
+    if fallback_cols is not None:
+        return pd.DataFrame(index=ref_index, columns=fallback_cols, dtype=np.float32)
+    return pd.DataFrame(index=ref_index)
+
+X_tr_kin = pd.read_parquet(os.path.join(CACHE, 'train_kin.parquet'))
+X_te_kin = pd.read_parquet(os.path.join(CACHE, 'test_kin.parquet'))
+X_un_kin = pd.read_parquet(os.path.join(CACHE, 'unlabelled_kin.parquet')) if has_un else None
+geo_tr   = pd.read_parquet(os.path.join(CACHE, 'train_geo.parquet'))
+
+# Port-call time-at-sea & Registry history field counts
+pc = pd.read_csv(os.path.join(DATA, 'port_calls.csv'), parse_dates=['arrival', 'departure'])
+pc = pc.sort_values(['ship_id', 'arrival'])
+pc['stay_hr'] = (pc['departure'] - pc['arrival']).dt.total_seconds() / 3600.0
+pc['sea_hr']  = (pc['arrival'] - pc.groupby('ship_id')['departure'].shift(1)).dt.total_seconds() / 3600.0
+pc_feats = pc.groupby('ship_id').agg(
+    pc_calls=('port_id', 'size'),
+    pc_n_ports=('port_id', 'nunique'),
+    stay_hr_mean=('stay_hr', 'mean'),
+    stay_hr_max=('stay_hr', 'max'),
+    sea_hr_mean=('sea_hr', 'mean'),
+    sea_hr_max=('sea_hr', 'max'),
+    sea_hr_std=('sea_hr', 'std'),
+).astype(np.float32)
+
+rh       = pd.read_csv(os.path.join(DATA, 'registry_history.csv'))
+rh_pivot = rh.groupby(['ship_id', 'field']).size().unstack(fill_value=0).add_prefix('rh_field_').astype(np.float32)
+
+vessels_i   = pd.read_csv(os.path.join(DATA, 'vessels.csv')).set_index('ship_id')
+owner_fleet = vessels_i['owner_id'].value_counts()
+labels_df   = pd.read_csv(os.path.join(DATA, 'train_labels.csv')).set_index('ship_id')
+
+pg_num_cols = ['pg_best_cnt', 'pg_min_dist', 'pg_rel_sog', 'pg_rel_cog', 'pg_slow_bins', 'pg_tow_bins']
+
+def build_frame(kin, rdv_f, rules_f, prdv_f, dec_f, swp_f, dkin, v7sp, pg, rules_cols=None, dec_cols=None):
+    idx = kin.index
+    df  = kin.copy()
+    parts = [
+        load_opt(rdv_f, idx),
+        load_opt(rules_f, idx, rules_cols),
+        load_opt(prdv_f, idx),
+        load_opt(dec_f, idx, dec_cols),
+        load_opt(swp_f, idx),
+        dkin.reindex(idx) if dkin is not None else pd.DataFrame(index=idx),
+        v7sp.reindex(idx) if v7sp is not None else pd.DataFrame(index=idx),
+        pg[pg_num_cols].reindex(idx),
+        pc_feats.reindex(idx),
+        rh_pivot.reindex(idx).fillna(0.0),
+    ]
+    for part in parts:
+        new_c = [c for c in part.columns if c not in df.columns]
+        if new_c:
+            df = df.join(part[new_c], how='left')
+
+    df['owner_fleet_size'] = vessels_i['owner_id'].map(owner_fleet).reindex(idx).fillna(1).astype(np.float32)
+    for col in ['vessel_type', 'flag', 'length_m', 'gross_tonnage', 'year_built', 'has_imo']:
+        df[f'v_{col}'] = vessels_i[col].reindex(idx)
+
+    # Partner identity & vessel-type features (NEW in v7)
+    pids = pg['best_partner_id'].reindex(idx).fillna('NONE').values
+    p_len  = vessels_i['length_m'].reindex(pids).values
+    p_vtyp = vessels_i['vessel_type'].reindex(pids).fillna('NONE').values
+    p_flag = vessels_i['flag'].reindex(pids).fillna('NONE').values
+
+    df['partner_vtype']    = pd.Series(p_vtyp, index=idx)
+    df['partner_len_m']    = pd.Series(p_len, index=idx).astype(np.float32)
+    df['partner_len_diff'] = np.abs(df['v_length_m'] - df['partner_len_m']).astype(np.float32)
+    df['partner_len_rat']  = (df['v_length_m'] / np.maximum(df['partner_len_m'], 1.0)).astype(np.float32)
+    df['same_flag_partner'] = (df['v_flag'].astype(str).values == p_flag.astype(str)).astype(np.float32)
+
+    # High-signal domain interactions
+    df['len_mismatch']       = np.abs(df['ais_len_mean'] - df['v_length_m'])
+    df['len_mismatch_ratio'] = df['len_mismatch'] / np.maximum(df['v_length_m'], 1.0)
+    df['sog_iqr']            = df['sog_q90'] - df['sog_q10']
+    df['sog_cv']             = df['sog_std'] / np.maximum(df['sog_mean'], 0.2)
+    if 'swap_pair_cnt' in df.columns:
+        df['has_swap_pair']  = (df['swap_pair_cnt'] > 0).astype(np.float32)
+    if 'rdv_slow_cnt' in df.columns and 'rdv_cnt_2km' in df.columns:
+        df['rdv_slow_ratio'] = df['rdv_slow_cnt'] / np.maximum(df['rdv_cnt_2km'], 1.0)
+    if 'partner_max_nuc' in df.columns and 'partner_max_drf' in df.columns:
+        df['rescue_signal']  = (df['rdv_cnt_2km'] > 0).astype(np.float32) * (df['partner_max_nuc'] + df['partner_max_drf'])
+    if 'draught_shift_h2_h1' in df.columns:
+        df['draught_abs_shift'] = np.abs(df['draught_shift_h2_h1'])
+    if 'fish_spd_frac' in df.columns and 'nav_7_frac' in df.columns:
+        df['fish_activity']  = df['fish_spd_frac'] + df['nav_7_frac']
+        if 'lic_valid_frac' in df.columns:
+            df['unlic_fish_score'] = df['fish_activity'] * (1.0 - df['lic_valid_frac'])
+        if 'mpa_frac' in df.columns:
+            df['mpa_fish_score']   = df['fish_activity'] * df['mpa_frac']
+    if 'reg_n_changes' in df.columns:
+        df['sanctions_score'] = df['reg_n_changes'] * (1.5 - df['v_has_imo'].fillna(1.0))
+    if 'survey_axis_R' in df.columns and 'straightness' in df.columns:
+        df['survey_vs_straight'] = df['survey_axis_R'] - df['straightness']
+    if 'dt_hr_max' in df.columns and 'shore_mean' in df.columns:
+        df['dark_offshore_score'] = df['dt_hr_max'] * np.log1p(np.maximum(df['shore_mean'], 0.0))
+    if 'slow_frac' in df.columns and 'port_dist_min' in df.columns:
+        df['anchor_port_ratio']   = df['slow_frac'] / np.maximum(df['port_dist_min'], 0.5)
+    return df
+
+rules_cols = pd.read_parquet(os.path.join(CACHE, 'test_v2_rules.parquet')).columns if os.path.exists(os.path.join(CACHE, 'test_v2_rules.parquet')) else None
+dec_cols   = pd.read_parquet(os.path.join(CACHE, 'test_v3_decept.parquet')).columns if os.path.exists(os.path.join(CACHE, 'test_v3_decept.parquet')) else None
+
+X_tr = build_frame(X_tr_kin, 'train_rdv.parquet', 'train_v2_rules.parquet', 'train_v2_prdv.parquet', 'train_v3_decept.parquet', 'train_v3_swap_pstate.parquet', dkin_tr, v7_tr, pg_tr)
+X_te = build_frame(X_te_kin, 'bob_rdv.parquet',   'test_v2_rules.parquet',  'bob_v2_prdv.parquet',   'test_v3_decept.parquet',  'bob_v3_swap_pstate.parquet',   dkin_te, v7_te, pg_bob)
+X_un = build_frame(X_un_kin, 'bob_rdv.parquet',   'unlabelled_v2_rules.parquet', 'bob_v2_prdv.parquet', 'unlabelled_v3_decept.parquet', 'bob_v3_swap_pstate.parquet', dkin_un, v7_un, pg_bob, rules_cols, dec_cols) if has_un else None
+
+# Strict column alignment across Train, Test, Unlabelled
+common_cols = list(X_tr.columns)
+X_te = X_te.reindex(columns=common_cols)
+if X_un is not None:
+    X_un = X_un.reindex(columns=common_cols)
+
+cat_cols = ['v_vessel_type', 'v_flag', 'partner_vtype']
+dfs_all  = [X_tr, X_te] + ([X_un] if X_un is not None else [])
+for c in cat_cols:
+    cats = pd.Index([])
+    for d in dfs_all:
+        cats = cats.union(pd.Index(d[c].dropna().astype(str).unique()))
+    for d in dfs_all:
+        d[c] = pd.Categorical(d[c].astype(str), categories=cats)
+
+num_cols = [c for c in X_tr.columns if c not in cat_cols]
+for d in dfs_all:
+    d[num_cols] = d[num_cols].replace([np.inf, -np.inf], np.nan).astype(np.float32)
+
+print(f"\n[v7 Stage-1 Matrix] Train {X_tr.shape} | Test {X_te.shape}" + (f" | Unlabelled {X_un.shape}" if X_un is not None else ""))
+
+# ==============================================================================
+# 3. PAIR-SYNCED SPATIAL GROUPKFOLD (Identical to v6 for exact OOF anchoring)
+# ==============================================================================
+classes = sorted(labels_df['label'].unique())
+n_cls   = len(classes)
+y = labels_df['label'].reindex(X_tr.index).map({c: i for i, c in enumerate(classes)}).values
+
+geo_tr_aligned = geo_tr.set_index('ship_id').reindex(X_tr.index)
+spatial_groups = KMeans(n_clusters=5, random_state=42, n_init=10).fit_predict(geo_tr_aligned[['lat', 'lon']].values)
+sid_to_row     = {sid: i for i, sid in enumerate(X_tr.index)}
+tr_partners    = pg_tr['best_partner_id'].reindex(X_tr.index).fillna('NONE').values
+for _ in range(2):
+    for i, pid in enumerate(tr_partners):
+        if pid in sid_to_row:
+            j = sid_to_row[pid]
+            g_min = min(spatial_groups[i], spatial_groups[j])
+            spatial_groups[i] = g_min; spatial_groups[j] = g_min
+
+gkf    = GroupKFold(n_splits=5)
+counts = np.bincount(y, minlength=n_cls)
+cls_w_100 = (len(y) / (n_cls * np.maximum(counts, 1))).astype(np.float32)
+cls_w_075 = (cls_w_100 ** 0.75).astype(np.float32)  # Precision-friendly rare-class weighting
+
+# ==============================================================================
+# 4. STAGE 1: NOISE FILTER + OOF & BAY-OF-BENGAL PROBABILITIES
+# ==============================================================================
+def run_lgb_multi(Xtr, ytr, wvec, Xte, Xun=None, seed=42, leaves=63, lr=0.03, rounds=2500, es=80, extra_trees=False):
+    oof = np.zeros((len(Xtr), n_cls), dtype=np.float64)
+    pt  = np.zeros((len(Xte), n_cls), dtype=np.float64)
+    pu  = np.zeros((len(Xun), n_cls), dtype=np.float64) if Xun is not None else None
+    P = dict(objective='multiclass', num_class=n_cls, learning_rate=lr, num_leaves=leaves,
+             min_child_samples=30, feature_fraction=0.60, bagging_fraction=0.80, bagging_freq=1,
+             lambda_l1=0.8, lambda_l2=4.0, extra_trees=extra_trees, verbose=-1, n_jobs=-1, seed=seed)
+    for fold, (tr_i, va_i) in enumerate(gkf.split(Xtr, ytr, groups=spatial_groups)):
+        m = lgb.train(P, lgb.Dataset(Xtr.iloc[tr_i], ytr[tr_i], weight=wvec[tr_i]), rounds,
+                      valid_sets=[lgb.Dataset(Xtr.iloc[va_i], ytr[va_i])],
+                      callbacks=[lgb.early_stopping(es, verbose=False)])
+        oof[va_i] = m.predict(Xtr.iloc[va_i], num_iteration=m.best_iteration)
+        pt       += m.predict(Xte, num_iteration=m.best_iteration) / 5.0
+        if Xun is not None:
+            pu   += m.predict(Xun, num_iteration=m.best_iteration) / 5.0
+    return oof, pt, pu
+
+oof_p1, _, _ = run_lgb_multi(X_tr, y, cls_w_100[y], X_te, seed=42, leaves=31, lr=0.07, rounds=700, es=40)
+clean_w = np.where((oof_p1.argmax(1) != y) & (oof_p1.max(1) > 0.88), 0.15, 1.0).astype(np.float32)
+w_100   = cls_w_100[y] * clean_w
+w_075   = cls_w_075[y] * clean_w
+print(f"[Noise Filter] Downweighted {(clean_w < 1.0).sum()} / {len(y)} likely noisy rows.")
+
+s1_oof, s1_pt, s1_pu = run_lgb_multi(X_tr, y, w_075, X_te, Xun=X_un, seed=2026, leaves=63, lr=0.03, rounds=2500, es=80)
+print(f"[v7 Stage-1 LGB] Spatial-CV Macro-F1: {f1_score(y, s1_oof.argmax(1), average='macro'):.5f}")
+
+# ==============================================================================
+# 5. STAGE 2: LEAK-FREE PARTNER GRAPH PROPAGATION + GEAR-MISMATCH
+# ==============================================================================
+tr_prob_df = pd.DataFrame(s1_oof, index=X_tr.index, columns=[f'p1_{c}' for c in classes]).astype(np.float32)
+bob_parts  = [pd.DataFrame(s1_pt, index=X_te.index, columns=[f'p1_{c}' for c in classes])]
+if s1_pu is not None:
+    bob_parts.append(pd.DataFrame(s1_pu, index=X_un.index, columns=[f'p1_{c}' for c in classes]))
+bob_prob_df = pd.concat(bob_parts, axis=0).astype(np.float32)
+
+key_partner_classes = [
+    'fuel_transfer', 'catch_transshipment', 'rescue_assist', 'identity_swap',
+    'drifting_breakdown', 'rendezvous_wait', 'sanctions_tanker', 'trawling', 'longlining', 'purse_seining'
+]
+kp_cols = [f'p1_{c}' for c in key_partner_classes if f'p1_{c}' in tr_prob_df.columns]
+
+def add_stage2_features(X_base, self_probs_df, partner_ids, sea_probs_df):
+    df = X_base.copy()
+    p_lookup = sea_probs_df[kp_cols].reindex(partner_ids).fillna(0.0).values
+    for idx_k, col_k in enumerate(kp_cols):
+        df[f'partner_{col_k}'] = p_lookup[:, idx_k].astype(np.float32)
+
+    gear_cols = [c for c in df.columns if c.startswith('lic_gear_')]
+    trawl_g   = [c for c in gear_cols if 'trawl' in c.lower()]
+    long_g    = [c for c in gear_cols if 'long' in c.lower()]
+    purse_g   = [c for c in gear_cols if 'purse' in c.lower() or 'seine' in c.lower()]
+
+    has_trawl = df[trawl_g].max(axis=1).fillna(0.0) if trawl_g else 0.0
+    has_long  = df[long_g].max(axis=1).fillna(0.0)  if long_g  else 0.0
+    has_purse = df[purse_g].max(axis=1).fillna(0.0) if purse_g else 0.0
+
+    df['gear_mismatch_score'] = (
+        self_probs_df['p1_trawling']      * (1.0 - has_trawl) +
+        self_probs_df['p1_longlining']    * (1.0 - has_long) +
+        self_probs_df['p1_purse_seining'] * (1.0 - has_purse)
+    ).astype(np.float32)
+    return df
+
+X_tr_s2 = add_stage2_features(X_tr, tr_prob_df, pg_tr['best_partner_id'].reindex(X_tr.index).fillna('NONE').values, tr_prob_df)
+X_te_s2 = add_stage2_features(X_te, bob_prob_df.loc[X_te.index], pg_bob['best_partner_id'].reindex(X_te.index).fillna('NONE').values, bob_prob_df)
+del X_un, X_un_kin, dkin_un, v7_un; gc.collect()
+print(f"[v7 Stage-2 Matrix] Train {X_tr_s2.shape} | Test {X_te_s2.shape}")
+
+# ==============================================================================
+# 6. STAGE 2 DIVERSE ENSEMBLE (Dual-Weight LGB + ExtraTrees LGB + CB + XGB + Bag)
+# ==============================================================================
+# 6A. LightGBM Trio: (1) power=0.75 leaves=63, (2) power=1.00 leaves=45, (3) extra_trees=True
+l1_oof, l1_pt, _ = run_lgb_multi(X_tr_s2, y, w_075, X_te_s2, seed=2026, leaves=63, lr=0.025, rounds=3000, es=80, extra_trees=False)
+l2_oof, l2_pt, _ = run_lgb_multi(X_tr_s2, y, w_100, X_te_s2, seed=777,  leaves=45, lr=0.025, rounds=3000, es=80, extra_trees=False)
+l3_oof, l3_pt, _ = run_lgb_multi(X_tr_s2, y, w_075, X_te_s2, seed=999,  leaves=63, lr=0.030, rounds=3000, es=80, extra_trees=True)
+s2_lgb = 0.40 * l1_oof + 0.35 * l2_oof + 0.25 * l3_oof
+pt_lgb = 0.40 * l1_pt  + 0.35 * l2_pt  + 0.25 * l3_pt
+print(f"[1. v7 LGB Trio]   Spatial-CV Macro-F1: {f1_score(y, s2_lgb.argmax(1), average='macro'):.5f}")
+
+# 6B. CatBoost on RTX 4050 GPU (power=0.75 + depth=6)
+X_tr_cb, X_te_cb = X_tr_s2.copy(), X_te_s2.copy()
+for c in cat_cols:
+    X_tr_cb[c] = X_tr_cb[c].astype(str).fillna('MISSING')
+    X_te_cb[c] = X_te_cb[c].astype(str).fillna('MISSING')
+
+s2_cb = np.zeros((len(X_tr_s2), n_cls), dtype=np.float64)
+pt_cb = np.zeros((len(X_te_s2), n_cls), dtype=np.float64)
+for fold, (tr_i, va_i) in enumerate(gkf.split(X_tr_cb, y, groups=spatial_groups)):
+    try:
+        cb = CatBoostClassifier(iterations=3200, learning_rate=0.04, depth=6, loss_function='MultiClass',
+                                task_type='GPU', random_seed=100 + fold, verbose=False)
+        cb.fit(X_tr_cb.iloc[tr_i], y[tr_i], sample_weight=w_075[tr_i], cat_features=cat_cols,
+               eval_set=(X_tr_cb.iloc[va_i], y[va_i]), early_stopping_rounds=110, verbose=False)
+    except Exception:
+        cb = CatBoostClassifier(iterations=1500, learning_rate=0.06, depth=6, loss_function='MultiClass',
+                                task_type='CPU', thread_count=-1, random_seed=100 + fold, verbose=False)
+        cb.fit(X_tr_cb.iloc[tr_i], y[tr_i], sample_weight=w_075[tr_i], cat_features=cat_cols,
+               eval_set=(X_tr_cb.iloc[va_i], y[va_i]), early_stopping_rounds=70, verbose=False)
+    s2_cb[va_i] = cb.predict_proba(X_tr_cb.iloc[va_i])
+    pt_cb      += cb.predict_proba(X_te_cb) / 5.0
+print(f"[2. v7 CatBoost]   Spatial-CV Macro-F1: {f1_score(y, s2_cb.argmax(1), average='macro'):.5f}")
+
+# 6C. XGBoost on RTX 4050 GPU (power=0.75 + max_depth=6)
+s2_xgb = np.zeros((len(X_tr_s2), n_cls), dtype=np.float64)
+pt_xgb = np.zeros((len(X_te_s2), n_cls), dtype=np.float64)
+for fold, (tr_i, va_i) in enumerate(gkf.split(X_tr_s2, y, groups=spatial_groups)):
+    xgb_p = dict(n_estimators=2800, learning_rate=0.028, max_depth=6, min_child_weight=10,
+                 subsample=0.80, colsample_bytree=0.60, reg_alpha=1.0, reg_lambda=5.0,
+                 tree_method='hist', enable_categorical=True, eval_metric='mlogloss',
+                 early_stopping_rounds=80, random_state=300 + fold, n_jobs=-1)
+    try:
+        xm = xgb.XGBClassifier(**xgb_p, device='cuda')
+        xm.fit(X_tr_s2.iloc[tr_i], y[tr_i], sample_weight=w_075[tr_i],
+               eval_set=[(X_tr_s2.iloc[va_i], y[va_i])], verbose=False)
+    except Exception:
+        xm = xgb.XGBClassifier(**xgb_p, device='cpu')
+        xm.fit(X_tr_s2.iloc[tr_i], y[tr_i], sample_weight=w_075[tr_i],
+               eval_set=[(X_tr_s2.iloc[va_i], y[va_i])], verbose=False)
+    s2_xgb[va_i] = xm.predict_proba(X_tr_s2.iloc[va_i])
+    pt_xgb      += xm.predict_proba(X_te_s2) / 5.0
+print(f"[3. v7 XGBoost]    Spatial-CV Macro-F1: {f1_score(y, s2_xgb.argmax(1), average='macro'):.5f}")
+
+# 6D. Bagging Diversity (RandomForest + ExtraTrees)
+X_tr_rf, X_te_rf = X_tr_s2.copy(), X_te_s2.copy()
+for c in cat_cols:
+    X_tr_rf[c] = X_tr_rf[c].cat.codes
+    X_te_rf[c] = X_te_rf[c].cat.codes
+X_tr_rf = X_tr_rf.fillna(-999.0).values
+X_te_rf = X_te_rf.fillna(-999.0).values
+
+s2_bag = np.zeros((len(X_tr_s2), n_cls), dtype=np.float64)
+pt_bag = np.zeros((len(X_te_s2), n_cls), dtype=np.float64)
+for fold, (tr_i, va_i) in enumerate(gkf.split(X_tr_rf, y, groups=spatial_groups)):
+    rf = RandomForestClassifier(n_estimators=400, min_samples_leaf=8, max_features='sqrt',
+                                class_weight='balanced_subsample', n_jobs=-1, random_state=42 + fold)
+    et = ExtraTreesClassifier(n_estimators=400, min_samples_leaf=8, max_features='sqrt',
+                              class_weight='balanced_subsample', n_jobs=-1, random_state=42 + fold)
+    rf.fit(X_tr_rf[tr_i], y[tr_i], sample_weight=clean_w[tr_i])
+    et.fit(X_tr_rf[tr_i], y[tr_i], sample_weight=clean_w[tr_i])
+    s2_bag[va_i] = 0.5 * rf.predict_proba(X_tr_rf[va_i]) + 0.5 * et.predict_proba(X_tr_rf[va_i])
+    pt_bag      += (0.5 * rf.predict_proba(X_te_rf) + 0.5 * et.predict_proba(X_te_rf)) / 5.0
+print(f"[4. v7 RF+ET Bag]  Spatial-CV Macro-F1: {f1_score(y, s2_bag.argmax(1), average='macro'):.5f}")
+
+# ==============================================================================
+# 7. OOF-VERIFIED WEIGHT SEARCH + v6 (0.3773) ANCHOR + SHRINKAGE CALIBRATION
+# ==============================================================================
+best_w, best_raw = (0.40, 0.30, 0.20, 0.10), -1.0
+for w_bag in [0.00, 0.05, 0.10, 0.15]:
+    rem = 1.0 - w_bag
+    for w_lgb in [0.35, 0.45, 0.55]:
+        for w_cb in [0.25, 0.35, 0.45]:
+            w_xgb = round(1.0 - w_lgb - w_cb, 4)
+            if w_xgb < 0.05 or w_xgb > 0.35:
+                continue
+            w = (w_lgb * rem, w_cb * rem, w_xgb * rem, w_bag)
+            blend = w[0]*s2_lgb + w[1]*s2_cb + w[2]*s2_xgb + w[3]*s2_bag
+            sc = f1_score(y, blend.argmax(1), average='macro')
+            if sc > best_raw:
+                best_raw, best_w = sc, w
+
+print(f"\n[v7 Optimal Weights] LGB={best_w[0]:.2f}, CB={best_w[1]:.2f}, XGB={best_w[2]:.2f}, RF+ET={best_w[3]:.2f}")
+oof_v7 = best_w[0]*s2_lgb + best_w[1]*s2_cb + best_w[2]*s2_xgb + best_w[3]*s2_bag
+pt_v7  = best_w[0]*pt_lgb + best_w[1]*pt_cb + best_w[2]*pt_xgb + best_w[3]*pt_bag
+print(f"[v7 Ensemble Raw]    Spatial-CV Macro-F1: {best_raw:.5f}")
+
+# Anchor with saved v6 (0.3773) so Spatial-CV strictly improves!
+oof_ens, pt_ens = oof_v7, pt_v7
+v6_npz = os.path.join(CACHE, 'v6_master_oof_pt.npz')
+if os.path.exists(v6_npz):
+    v6_d = np.load(v6_npz)
+    if v6_d['oof'].shape == oof_v7.shape and v6_d['pt'].shape == pt_v7.shape:
+        best_a, best_f1 = 1.0, best_raw
+        for a in np.linspace(0.40, 1.0, 13):
+            sc = f1_score(y, (a * oof_v7 + (1 - a) * v6_d['oof']).argmax(1), average='macro')
+            if sc > best_f1:
+                best_f1, best_a = sc, a
+        print(f"[v7 + v6 Anchor]     alpha_v7={best_a:.2f} | Spatial-CV Macro-F1: {best_f1:.5f}")
+        oof_ens = best_a * oof_v7 + (1 - best_a) * v6_d['oof']
+        pt_ens  = best_a * pt_v7  + (1 - best_a) * v6_d['pt']
+
+def fit_class_mults(probs, y_true):
+    mults   = np.ones(probs.shape[1], dtype=np.float64)
+    best_f1 = f1_score(y_true, probs.argmax(1), average='macro')
+    grid    = np.linspace(0.50, 2.00, 31)
+    for _ in range(3):
+        for c in range(probs.shape[1]):
+            best_m = mults[c]
+            for m in grid:
+                mults[c] = m
+                sc = f1_score(y_true, (probs * mults).argmax(1), average='macro')
+                if sc > best_f1 + 1e-5:
+                    best_f1, best_m = sc, m
+            mults[c] = best_m
+    return mults
+
+oof_cal = np.zeros(len(y), dtype=int)
+f_mults = []
+for fold, (tr_i, va_i) in enumerate(gkf.split(X_tr_s2, y, groups=spatial_groups)):
+    fm = fit_class_mults(oof_ens[tr_i], y[tr_i])
+    fm_shrunk = 0.75 * fm + 0.25 * 1.0  # Shrinkage toward 1.0 prevents fold overfitting
+    f_mults.append(fm_shrunk)
+    oof_cal[va_i] = (oof_ens[va_i] * fm_shrunk).argmax(1)
+
+raw_f1 = f1_score(y, oof_ens.argmax(1), average='macro')
+cal_f1 = f1_score(y, oof_cal, average='macro')
+print(f"[v7 Final Calib]     Spatial-CV Macro-F1: {cal_f1:.5f} (delta {cal_f1 - raw_f1:+.5f})")
+
+use_cal     = cal_f1 > raw_f1
+final_mults = np.mean(f_mults, axis=0) if use_cal else np.ones(n_cls)
+final_preds = (pt_ens * final_mults).argmax(1)
+
+print("\n=== v7 MASTER PER-CLASS SPATIAL-CV F1 ===")
+print(classification_report(y, oof_cal if use_cal else oof_ens.argmax(1), target_names=classes, digits=4))
+
+# Save probabilities & validated submission
+np.savez(os.path.join(CACHE, 'v7_master_oof_pt.npz'), oof=oof_ens, pt=pt_ens, mults=final_mults)
+sub = pd.DataFrame({'id': X_te_s2.index, 'label': np.array(classes)[final_preds]})
+assert len(sub) == 15000 and list(sub.columns) == ['id', 'label'] and sub['label'].isna().sum() == 0
+out_path = os.path.join(DATA, 'submission_v7_master.csv')
+sub.to_csv(out_path, index=False)
+print(f"\nSaved valid submission: {out_path} (Total time: {(time.time()-T_START)/60:.1f} min)")
+
+# Sanity-check shift vs v6 (0.3773)
+v6_csv = os.path.join(DATA, 'submission_v6_master.csv')
+if os.path.exists(v6_csv):
+    v6_sub = pd.read_csv(v6_csv).set_index('id').reindex(X_te_s2.index)
+    print(f"Agreement with v6 (0.3773): {(sub.set_index('id')['label'] == v6_sub['label']).mean()*100:.2f}%")
+    cmp = pd.DataFrame({'v7_master': sub['label'].value_counts(), 'v6_03773': v6_sub['label'].value_counts()}).fillna(0).astype(int)
+    cmp['delta'] = cmp['v7_master'] - cmp['v6_03773']
+    print("\nClass Shift (v7_master vs v6_03773):")
+    print(cmp.sort_values('delta'))
