@@ -1,4 +1,4 @@
-# Dark Fleet Round 2 — Maritime Vessel Activity Classification (Rank 83 | 0.3919 LB)
+# Dark Fleet Round 2 — Maritime Vessel Activity Classification  
 
 18-class maritime vessel activity classification under severe cross-sea domain shift (**Arabian Sea** training set to **Bay of Bengal** test set), developed and trained end-to-end locally on a single NVIDIA RTX 4050 laptop GPU.
 
